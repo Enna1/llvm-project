@@ -41,11 +41,14 @@
 //===----------------------------------------------------------------------===//
 
 #include "llvm/Transforms/Utils/CodeLayout.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 
 #include <cmath>
+#include <cstdint>
 #include <set>
+#include <tuple>
 
 using namespace llvm;
 using namespace llvm::codelayout;
@@ -399,27 +402,8 @@ struct ChainEdge {
       DstChain = To;
   }
 
-  bool hasCachedMergeGain(ChainT *Src, ChainT *Dst) const {
-    return Src == SrcChain ? CacheValidForward : CacheValidBackward;
-  }
-
-  MergeGainT getCachedMergeGain(ChainT *Src, ChainT *Dst) const {
+  MergeGainT &getCachedMergeGain(ChainT *Src) {
     return Src == SrcChain ? CachedGainForward : CachedGainBackward;
-  }
-
-  void setCachedMergeGain(ChainT *Src, ChainT *Dst, MergeGainT MergeGain) {
-    if (Src == SrcChain) {
-      CachedGainForward = MergeGain;
-      CacheValidForward = true;
-    } else {
-      CachedGainBackward = MergeGain;
-      CacheValidBackward = true;
-    }
-  }
-
-  void invalidateCache() {
-    CacheValidForward = false;
-    CacheValidBackward = false;
   }
 
   void setMergeGain(MergeGainT Gain) { CachedGain = Gain; }
@@ -440,13 +424,9 @@ private:
 
   // Cached gain values for merging the pair of chains. Since the gain of
   // merging (Src, Dst) and (Dst, Src) might be different, we store both values
-  // here and a flag indicating which of the options results in a higher gain.
-  // Cached gain values.
+  // here.
   MergeGainT CachedGainForward;
   MergeGainT CachedGainBackward;
-  // Whether the cached value must be recomputed.
-  bool CacheValidForward{false};
-  bool CacheValidBackward{false};
 };
 
 bool NodeT::isSuccessor(const NodeT *Other) const {
@@ -663,7 +643,7 @@ private:
       AllChains.emplace_back(Node.Index, &Node);
       Node.CurChain = &AllChains.back();
       if (Node.ExecutionCount > 0)
-        HotChains.push_back(&AllChains.back());
+        HotChains.insert(&AllChains.back());
     }
 
     // Initialize chain edges.
@@ -737,66 +717,116 @@ private:
     }
   }
 
-  /// Merge pairs of chains while improving the ExtTSP objective.
-  void mergeChainPairs() {
-    /// Deterministically compare pairs of chains.
+  // Order by decreasing gain, then by the first node ID of each chain.
+  // Exact scores give the queue a strict weak ordering.
+  using CandidateQueue = std::set<std::tuple<double, uint64_t, uint64_t>>;
+
+  std::pair<ChainT *, ChainT *> getBestChainPair(const CandidateQueue &Queue) {
+    auto [NegScore, PredID, SuccID] = *Queue.begin();
+    auto Next = Queue.upper_bound({NegScore, UINT64_MAX, UINT64_MAX});
+    // If the largest distinct scores overlap within EPS, the tie break
+    // depends on traversal order. Replay it using the cached gains below.
+    if (std::isfinite(NegScore) &&
+        (Next == Queue.end() || -std::get<0>(*Next) + EPS < -NegScore))
+      return {AllNodes[PredID].CurChain, AllNodes[SuccID].CurChain};
+
+    // Deterministically compare pairs of chains.
     auto compareChainPairs = [](const ChainT *A1, const ChainT *B1,
                                 const ChainT *A2, const ChainT *B2) {
-      return std::make_tuple(A1->Id, B1->Id) < std::make_tuple(A2->Id, B2->Id);
+      return std::tie(A1->Id, B1->Id) < std::tie(A2->Id, B2->Id);
     };
 
-    while (HotChains.size() > 1) {
-      ChainT *BestChainPred = nullptr;
-      ChainT *BestChainSucc = nullptr;
-      MergeGainT BestGain;
-      // Iterate over all pairs of chains.
-      for (ChainT *ChainPred : HotChains) {
-        // Get candidates for merging with the current chain.
-        for (const auto &[ChainSucc, Edge] : ChainPred->Edges) {
-          // Ignore loop edges.
-          if (Edge->isSelfEdge())
-            continue;
-          // Skip the merge if the combined chain violates the maximum specified
-          // size.
-          if (ChainPred->numBlocks() + ChainSucc->numBlocks() >= MaxChainSize)
-            continue;
-          // Don't merge the chains if they have vastly different densities.
-          // Skip the merge if the ratio between the densities exceeds
-          // MaxMergeDensityRatio. Smaller values of the option result in fewer
-          // merges, and hence, more chains.
-          const double ChainPredDensity = ChainPred->density();
-          const double ChainSuccDensity = ChainSucc->density();
-          assert(ChainPredDensity > 0.0 && ChainSuccDensity > 0.0 &&
-                 "incorrectly computed chain densities");
-          auto [MinDensity, MaxDensity] =
-              std::minmax(ChainPredDensity, ChainSuccDensity);
-          const double Ratio = MaxDensity / MinDensity;
-          if (Ratio > MaxMergeDensityRatio)
-            continue;
+    MergeGainT BestGain;
+    ChainT *BestPred = nullptr;
+    ChainT *BestSucc = nullptr;
+    // Iterate over all pairs of adjacent chains.
+    for (ChainT &Pred : AllChains) {
+      // Get candidates for merging with the current chain.
+      for (const auto &[Succ, Edge] : Pred.Edges) {
+        MergeGainT CurGain = Edge->getCachedMergeGain(&Pred);
+        if (CurGain.score() <= EPS)
+          continue;
 
-          // Compute the gain of merging the two chains.
-          MergeGainT CurGain = getBestMergeGain(ChainPred, ChainSucc, Edge);
-          if (CurGain.score() <= EPS)
-            continue;
-
-          if (BestGain < CurGain ||
-              (std::abs(CurGain.score() - BestGain.score()) < EPS &&
-               compareChainPairs(ChainPred, ChainSucc, BestChainPred,
-                                 BestChainSucc))) {
-            BestGain = CurGain;
-            BestChainPred = ChainPred;
-            BestChainSucc = ChainSucc;
-          }
+        if (BestGain < CurGain ||
+            (std::abs(CurGain.score() - BestGain.score()) < EPS &&
+             compareChainPairs(&Pred, Succ, BestPred, BestSucc))) {
+          BestGain = CurGain;
+          BestPred = &Pred;
+          BestSucc = Succ;
         }
       }
+    }
+    assert(BestPred && BestSucc && "expected a profitable merge");
+    return {BestPred, BestSucc};
+  }
 
-      // Stop merging when there is no improvement.
-      if (BestGain.score() <= EPS)
-        break;
+  /// Merge pairs of chains while improving the ExtTSP objective.
+  void mergeChainPairs() {
+    CandidateQueue Queue;
+
+    auto insertCandidate = [&](ChainT *Pred, ChainT *Succ, ChainEdge *Edge) {
+      // Ignore loop edges.
+      if (Edge->isSelfEdge())
+        return;
+      // Skip the merge if the combined chain violates the maximum specified
+      // size.
+      if (Pred->numBlocks() + Succ->numBlocks() >= MaxChainSize)
+        return;
+      // Don't merge the chains if they have vastly different densities.
+      // Skip the merge if the ratio between the densities exceeds
+      // MaxMergeDensityRatio. Smaller values of the option result in fewer
+      // merges, and hence, more chains.
+      const double PredDensity = Pred->density();
+      const double SuccDensity = Succ->density();
+      assert(PredDensity > 0.0 && SuccDensity > 0.0 &&
+             "incorrectly computed chain densities");
+      auto [MinDensity, MaxDensity] = std::minmax(PredDensity, SuccDensity);
+      const double Ratio = MaxDensity / MinDensity;
+      if (Ratio > MaxMergeDensityRatio)
+        return;
+
+      // Compute the gain of merging the two chains.
+      MergeGainT Gain = getBestMergeGain(Pred, Succ, Edge);
+      Edge->getCachedMergeGain(Pred) = Gain;
+      if (Gain.score() > EPS)
+        Queue.emplace(-Gain.score(), Pred->Id, Succ->Id);
+    };
+
+    for (ChainT *Pred : HotChains)
+      for (const auto &[Succ, Edge] : Pred->Edges)
+        insertCandidate(Pred, Succ, Edge);
+
+    auto eraseCandidate = [&](ChainT *Pred, ChainT *Succ, ChainEdge *Edge) {
+      MergeGainT &Gain = Edge->getCachedMergeGain(Pred);
+      if (Gain.score() <= EPS)
+        return;
+      Queue.erase({-Gain.score(), Pred->Id, Succ->Id});
+      Gain = MergeGainT();
+    };
+    auto removeCandidates = [&](ChainT *Chain) {
+      for (const auto &[Other, Edge] : Chain->Edges) {
+        eraseCandidate(Chain, Other, Edge);
+        eraseCandidate(Other, Chain, Edge);
+      }
+    };
+
+    // Stop merging when there is no improvement.
+    while (HotChains.size() > 1 && !Queue.empty()) {
+      auto [Pred, Succ] = getBestChainPair(Queue);
+      MergeGainT Gain = Pred->getEdge(Succ)->getCachedMergeGain(Pred);
+
+      // Invalidate caches and remove old queue entries before the chain IDs
+      // change. Only edges incident to the merged chains are affected.
+      removeCandidates(Pred);
+      removeCandidates(Succ);
 
       // Merge the best pair of chains.
-      mergeChains(BestChainPred, BestChainSucc, BestGain.mergeOffset(),
-                  BestGain.mergeType());
+      mergeChains(Pred, Succ, Gain.mergeOffset(), Gain.mergeType());
+      for (const auto &[Other, Edge] : Pred->Edges) {
+        insertCandidate(Pred, Other, Edge);
+        if (HotChains.contains(Other))
+          insertCandidate(Other, Pred, Edge);
+      }
     }
   }
 
@@ -850,9 +880,6 @@ private:
   /// element being the corresponding merging type.
   MergeGainT getBestMergeGain(ChainT *ChainPred, ChainT *ChainSucc,
                               ChainEdge *Edge) const {
-    if (Edge->hasCachedMergeGain(ChainPred, ChainSucc))
-      return Edge->getCachedMergeGain(ChainPred, ChainSucc);
-
     assert(!Edge->jumps().empty() && "trying to merge chains w/o jumps");
     // Precompute jumps between ChainPred and ChainSucc.
     ChainEdge *EdgePP = ChainPred->getEdge(ChainPred);
@@ -920,7 +947,6 @@ private:
       }
     }
 
-    Edge->setCachedMergeGain(ChainPred, ChainSucc, Gain);
     return Gain;
   }
 
@@ -969,11 +995,7 @@ private:
     }
 
     // Remove the chain from the list of active chains.
-    llvm::erase(HotChains, From);
-
-    // Invalidate caches.
-    for (auto EdgeIt : Into->Edges)
-      EdgeIt.second->invalidateCache();
+    HotChains.erase(From);
   }
 
   /// Concatenate all chains into the final order.
@@ -1028,8 +1050,8 @@ private:
   /// All edges between the chains.
   std::vector<ChainEdge> AllEdges;
 
-  /// Active chains. The vector gets updated at runtime when chains are merged.
-  std::vector<ChainT *> HotChains;
+  /// Active chains. The set gets updated at runtime when chains are merged.
+  DenseSet<ChainT *> HotChains;
 };
 
 /// The implementation of the Cache-Directed Sort (CDSort) algorithm for

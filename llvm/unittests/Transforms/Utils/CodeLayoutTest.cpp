@@ -8,6 +8,17 @@ using namespace llvm::codelayout;
 using testing::ElementsAreArray;
 
 namespace {
+TEST(CodeLayout, ExtTspSymmetricSuccessors) {
+  // Blocks 1 and 2 are interchangeable. Roundoff when scoring the two
+  // three-block layouts must still allow the chain ID to break the tie.
+  const uint64_t Sizes[] = {4, 4, 4};
+  const uint64_t Counts[] = {2, 3, 3};
+  const EdgeCount Edges[] = {{0, 1, 1}, {0, 2, 1}, {1, 2, 2},
+                             {1, 0, 1}, {2, 1, 2}, {2, 0, 1}};
+  EXPECT_THAT(computeExtTspLayout(Sizes, Counts, Edges),
+              ElementsAreArray({0, 1, 2}));
+}
+
 TEST(CodeLayout, ThreeFunctions) {
   // Place the most likely successor (2) first.
   {
